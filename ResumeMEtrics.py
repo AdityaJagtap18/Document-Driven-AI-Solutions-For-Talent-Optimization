@@ -98,12 +98,29 @@ def compute_candidate_metrics(df: pd.DataFrame, config: dict, jd_vector, semanti
     weights = config["weights"]
     norm_multiplier = config["normalize_multiplier"]
 
+    # REAL BUG FIX: "Semantic Match Score" used to compare every candidate
+    # against the single `jd_vector` passed in (whichever JD ResumeParser.py
+    # picked as "most recently modified" for the whole batch), even for
+    # candidates who applied for -- and were already resolved against, see
+    # ResumeParser.py's resolve_jd_for_resume() -- a specific, different
+    # jd_id. Now each row is matched against its OWN jd_id's vector
+    # (from jds_with_vectors, the same per-JD embeddings "JD Matches"
+    # already computes) when one is on record, falling back to the
+    # single `jd_vector` passed in -- today's behavior -- for rows with no
+    # jd_id (e.g. older CSVs/synthetic test data predating this column, or
+    # a standalone/CLI run with only one JD in jd_folder/).
+    jd_vector_by_id = {jd["jd_id"]: jd["vector"] for jd in (jds_with_vectors or [])}
+
+    def _row_jd_vector(row):
+        row_jd_id = row.get("jd_id") if hasattr(row, "get") else None
+        return jd_vector_by_id.get(row_jd_id, jd_vector) if row_jd_id else jd_vector
+
     df = df.copy()
     df.insert(df.columns.get_loc("JD Match") + 1, "JD Match Score", df["JD Match"].apply(jd_match_score))
     df.insert(
         df.columns.get_loc("JD Match Score") + 1,
         "Semantic Match Score",
-        df.apply(lambda row: semantic_match_score_or_fallback(row, jd_vector, semantic_store), axis=1),
+        df.apply(lambda row: semantic_match_score_or_fallback(row, _row_jd_vector(row), semantic_store), axis=1),
     )
     df.insert(
         df.columns.get_loc("Semantic Match Score") + 1,
