@@ -138,7 +138,21 @@ MERGE_EXTRACTION_PROMPT = get_active_prompt_template("resume_merge_structured_ex
 _context_lake_dir = Path(__file__).resolve().parent / "context-lake"
 sys.path.insert(0, str(_context_lake_dir))
 from candidate_id import candidate_id_for  # noqa: E402
-from repositories import upsert_candidate  # noqa: E402
+from repositories import upsert_candidate, find_candidate_by_resume_name  # noqa: E402
+
+# === Multi-JD scoring (jd_manager.py) ===
+# REAL BUG FIX: this script used to embed a single "most recently modified"
+# JD once per run and score every resume in the batch against it, even
+# though a candidate who applied through the web portal (azure-functions/
+# api_blueprint.py's /apply) already has their own jd_id recorded on their
+# context-lake candidate record. That jd_id was captured but never actually
+# read back here (see api_blueprint.py's apply() docstring: "jd_id ... REAL
+# GAP"), so two candidates who applied for two different roles were both
+# silently scored against whichever JD happened to be newest on disk. Each
+# resume now resolves its OWN jd_id (falling back to the latest-modified JD
+# -- today's behavior -- when no prior candidate record exists, e.g. the
+# standalone/CLI batch-folder workflow this script has always supported).
+import jd_manager  # noqa: E402
 
 # === Configuration ===
 jd_folder = Path("JD_Folder")
@@ -301,14 +315,47 @@ if not jd_files:
     exit()
 
 latest_jd_file = max(jd_files, key=lambda f: f.stat().st_mtime)
+default_jd_id = latest_jd_file.stem
 with open(latest_jd_file, "r", encoding="utf-8") as f:
     jd = f.read()
-print(f"Loaded JD from: {latest_jd_file.name}")
+print(f"Loaded default JD from: {latest_jd_file.name}")
 
-# Embedded once per run (not once per resume) — the JD doesn't change across
-# the batch, so this is both a cost and a latency win over the naive approach.
+# Embedded once per run (not once per resume) — the default JD doesn't
+# change across the batch, so this is both a cost and a latency win over
+# re-embedding it per resume. Other JDs (when a resume's own jd_id points
+# at one of them) are embedded lazily, on first use, into this same cache.
 jd_vector = embed_text(jd)
+_jd_vector_cache = {default_jd_id: (jd, jd_vector)}
 semantic_store = LocalVectorStore(str(SEMANTIC_INDEX_PATH))
+
+
+def resolve_jd_for_resume(filename: str):
+    """Returns (jd_id, jd_text, jd_vector) for this resume: its own jd_id
+    (from an existing context-lake candidate record, e.g. the web apply
+    flow) if one is on file and still resolves to a real JD in jd_folder,
+    otherwise the default_jd_id/jd/jd_vector loaded above -- today's
+    behavior, preserved as the fallback for the standalone/CLI batch-folder
+    workflow where no prior candidate record (and so no jd_id) exists."""
+    try:
+        existing = find_candidate_by_resume_name(filename)
+    except Exception as e:
+        write_log(f"jd_id lookup skipped for {filename} (falling back to default JD): {e}")
+        existing = None
+
+    jd_id = (existing or {}).get("jd_id") or None
+    if not jd_id:
+        return default_jd_id, jd, jd_vector
+
+    if jd_id not in _jd_vector_cache:
+        jd_path = jd_folder / f"{jd_id}.txt"
+        if not jd_path.exists():
+            write_log(f"jd_id '{jd_id}' on record for {filename} has no matching JD file; falling back to default JD")
+            return default_jd_id, jd, jd_vector
+        jd_text = jd_path.read_text(encoding="utf-8")
+        _jd_vector_cache[jd_id] = (jd_text, embed_text(jd_text))
+
+    resolved_jd_text, resolved_jd_vector = _jd_vector_cache[jd_id]
+    return jd_id, resolved_jd_text, resolved_jd_vector
 
 # === Parse Resumes ===
 pdf_paths = list(input_folder.glob("*.pdf"))
@@ -331,10 +378,12 @@ for pdf_path in pdf_paths:
     # docstring comment for the full stage list this trace covers.
     resume_trace_id = observability.new_trace_id()
     resume_correlation_id = candidate_id_for(filename)
+    resume_jd_id, resume_jd, resume_jd_vector = resolve_jd_for_resume(filename)
 
     try:
-        parsed_data = summarize_pdf(pdf_path, jd, jd_vector, semantic_store, resume_trace_id, resume_correlation_id)
+        parsed_data = summarize_pdf(pdf_path, resume_jd, resume_jd_vector, semantic_store, resume_trace_id, resume_correlation_id)
         parsed_data["resume_name"] = filename
+        parsed_data["jd_id"] = resume_jd_id
         all_data.append(parsed_data)
         semantic_store.save()  # persisted per-resume so a later crash doesn't lose earlier progress
 
